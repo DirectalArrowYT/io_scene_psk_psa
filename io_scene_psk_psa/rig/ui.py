@@ -6,10 +6,25 @@ from .builder import (
 )
 from .operators import (
     PSK_OT_rig_bake_fk_to_ik, PSK_OT_rig_bake_ik_to_fk, PSK_OT_rig_make_animate_ready, PSK_OT_rig_remove,
-    PSK_OT_rig_reset_controls, PSK_OT_rig_snap, PSK_OT_rig_update, _get_armature,
+    PSK_OT_rig_reset_controls, PSK_OT_rig_select_fingers, PSK_OT_rig_snap, PSK_OT_rig_update, _get_armature,
 )
 
 SIDE_LABELS = {'L': 'Left', 'R': 'Right'}
+
+
+def _draw_finger_selection(layout):
+    box = layout.box()
+    box.label(text='Select Fingers', icon='RESTRICT_SELECT_OFF')
+    row = box.row(align=True)
+    for side, text in (('L', 'Left'), ('ALL', 'Both'), ('R', 'Right')):
+        op = row.operator(PSK_OT_rig_select_fingers.bl_idname, text=text)
+        op.side = side
+        op.bones = 'BOTH'
+    row = box.row(align=True)
+    op = row.operator(PSK_OT_rig_select_fingers.bl_idname, text='Bones Only', icon='BONE_DATA')
+    op.bones = 'DEFORM'
+    op = row.operator(PSK_OT_rig_select_fingers.bl_idname, text='Controls Only', icon='HAND')
+    op.bones = 'CONTROLS'
 
 
 class PSK_PT_rig(Panel):
@@ -29,6 +44,7 @@ class PSK_PT_rig(Panel):
         if info is None:
             layout.label(text='No control rig', icon='INFO')
             layout.operator(PSK_OT_rig_make_animate_ready.bl_idname, icon='ARMATURE_DATA')
+            _draw_finger_selection(layout)
             return
 
         if is_rig_outdated(armature_object):
@@ -75,6 +91,15 @@ class PSK_PT_rig(Panel):
             box = layout.box()
             box.label(text='Eyes', icon='HIDE_OFF')
             box.prop(armature_object, f'["{eyes["prop"]}"]', text='Aim at Target', slider=True)
+
+        _draw_finger_selection(layout)
+
+        # Joint helpers.
+        helpers_prop = info.get('joint_helpers_prop')
+        if helpers_prop and helpers_prop in armature_object:
+            box = layout.box()
+            box.label(text='Joint Helpers (_EX)', icon='CONSTRAINT_BONE')
+            box.prop(armature_object, f'["{helpers_prop}"]', text='Follow Joints', slider=True)
 
         # Bone collections.
         armature_data = armature_object.data

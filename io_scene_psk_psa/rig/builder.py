@@ -511,6 +511,8 @@ def _dominant_axis(vector: Vector) -> int:
 #   * 'swing': the helper follows the joint without its twist (shoulders & hips).
 #   * 'bend': a fraction of the bend of the joint, without its twist (elbows & knees).
 #   * 'twist': a fraction of the rotation of the joint about the Y axis of the helper (wrists & ankles).
+JOINT_HELPERS_PROPERTY = 'joint_helpers'
+
 JOINT_HELPER_RULES = {
     'upper': ('swing', None),
     'lower': ('bend', 0.5),
@@ -563,8 +565,16 @@ def _build_joint_helpers(skeleton: Skeleton, smap: SkeletonMap, rest: dict, leng
             items.append({'joint': joint, 'mch': mch, 'helpers': [helper], 'rule': rule, 'value': value,
                           'bend_axis': bend_axis})
     info['joint_helpers'] = items
+    prop = JOINT_HELPERS_PROPERTY
+    if items:
+        info['joint_helpers_prop'] = prop
+        if prop not in info.setdefault('properties', []):
+            info['properties'].append(prop)
 
     def joint_helpers_job(pose):
+        if items:
+            _ensure_float_property(armature_object, prop, 1.0, 0.0, 1.0,
+                                   'Joint helper bones (_EX): 1 = follow the joints, 0 = use their keys')
         for item in items:
             mch_bone = pose[item['mch']]
             rule, value = item['rule'], item['value']
@@ -595,8 +605,35 @@ def _build_joint_helpers(skeleton: Skeleton, smap: SkeletonMap, rest: dict, leng
                 copy.owner_space = 'LOCAL'
                 copy.target_space = 'LOCAL_OWNER_ORIENT'
                 copy.mix_mode = 'REPLACE'
+                _add_driver(copy, 'influence', armature_object, prop)
         return None
     constraint_jobs.append(('joint_helpers', joint_helpers_job))
+
+
+def _action_keys_bones(action, names: set[str]) -> bool:
+    """Whether the action rotates any of the bones away from rest."""
+    for layer in action.layers:
+        for strip in layer.strips:
+            for channelbag in strip.channelbags:
+                for fcurve in channelbag.fcurves:
+                    path = fcurve.data_path
+                    if not path.startswith('pose.bones["') or not path.endswith('.rotation_quaternion'):
+                        continue
+                    if fcurve.array_index == 0 or path[12:path.index('"]')] not in names:
+                        continue
+                    if any(abs(k.co.y) > 1e-3 for k in fcurve.keyframe_points):
+                        return True
+    return False
+
+
+def action_keys_joint_helpers(armature_object: Object, action) -> bool:
+    """
+    Whether the action has its own animation for the joint helper bones (e.g., game animations), in which case the
+    helpers should use their keys instead of following the joints.
+    """
+    info = get_rig_info(armature_object) or {}
+    helpers = {h for item in info.get('joint_helpers', []) for h in item['helpers']}
+    return bool(info.get('joint_helpers_prop') and helpers and action is not None and _action_keys_bones(action, helpers))
 
 
 def _assign_joint_helper_collection(armature_data: Armature, info: dict, collections: dict):

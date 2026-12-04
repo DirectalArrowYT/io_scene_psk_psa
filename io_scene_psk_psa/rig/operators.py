@@ -6,7 +6,7 @@ from bpy.props import BoolProperty, EnumProperty
 from bpy.types import Armature, Context, Object, Operator
 from mathutils import Quaternion, Vector
 
-from ..shared.helpers import get_bone_rest_correction
+from ..shared.helpers import get_bone_rest_correction, is_rig_bone
 from .bake import (
     bake_fk_to_ik,
     bake_ik_to_fk,
@@ -16,8 +16,10 @@ from .bake import (
     snap_ik_to_fk,
     _reset_pose_bones,
 )
-from .builder import RigOptions, build_rig, get_rig_info, has_rig, is_rig_outdated, remove_rig, upgrade_rig
-from .orientation import reorient_armature_bones
+from .builder import RigOptions, build_rig, get_rig_info, has_rig, is_rig_outdated, remove_rig, set_rig_property, upgrade_rig, \
+    action_keys_joint_helpers
+from .orientation import reorient_armature_bones, skeleton_from_bones
+from .skeleton import analyze_skeleton
 from ..psk.properties import eye_style_items
 
 
@@ -96,7 +98,8 @@ def _convert_actions_for_new_orientation(armature_object: Object, old_correction
     return converted
 
 
-def make_armature_animate_ready(context: Context, armature_object: Object, options: RigOptions, fix_orientation: bool = True) -> list[str]:
+def make_armature_animate_ready(context: Context, armature_object: Object, options: RigOptions, fix_orientation: bool = True,
+                                keep_animation: bool = True) -> list[str]:
     warnings = []
     if fix_orientation:
         armature_data = typing_cast(Armature, armature_object.data)
@@ -107,7 +110,31 @@ def make_armature_animate_ready(context: Context, armature_object: Object, optio
         _convert_actions_for_new_orientation(armature_object, old)
     result = build_rig(context, armature_object, options)
     warnings.extend(result.warnings)
+    if keep_animation:
+        warnings.extend(_keep_active_animation(context, armature_object))
     return warnings
+
+
+def _keep_active_animation(context: Context, armature_object: Object) -> list[str]:
+    """
+    The controls of a new rig are at rest and the IK switches are on, which would override the animation the armature
+    already has. Keys the controls to match the active action, and lets the joint helper bones keep their own keys if
+    the action has them (e.g., game animations).
+    """
+    if armature_object.animation_data is None or armature_object.animation_data.action is None:
+        return []
+    info = get_rig_info(armature_object) or {}
+    action = armature_object.animation_data.action
+    if action_keys_joint_helpers(armature_object, action):
+        set_rig_property(armature_object, info['joint_helpers_prop'], 0.0)
+    if not info.get('arms') and not info.get('legs') and not info.get('eyes'):
+        return []
+    start, end = get_action_frame_range(action)
+    try:
+        bake_fk_to_ik(context, armature_object, start, end)
+    except RuntimeError as e:
+        return [f'Could not key the controls to the animation: {e}']
+    return []
 
 
 class RigOptionsMixin:
@@ -154,6 +181,10 @@ class PSK_OT_rig_make_animate_ready(Operator, RigOptionsMixin):
                                   description='Re-orient the bones so that the bone tails point to the next joint. '
                                               'Required for IK. Existing actions are converted automatically')
 
+    keep_animation: BoolProperty(name='Keep Animation', default=True,
+                                 description='Key the IK & eye controls to match the active action (Bake FK → IK), '
+                                             'and let the joint helper bones keep their keys if the action has them')
+
     @classmethod
     def poll(cls, context):
         return _get_armature(context) is not None
@@ -164,6 +195,7 @@ class PSK_OT_rig_make_animate_ready(Operator, RigOptionsMixin):
         col.use_property_split = True
         col.use_property_decorate = False
         col.prop(self, 'fix_orientation')
+        col.prop(self, 'keep_animation')
         self.draw_rig_options(layout)
 
     def execute(self, context):
@@ -172,7 +204,8 @@ class PSK_OT_rig_make_animate_ready(Operator, RigOptionsMixin):
         previous_mode = context.mode
         if previous_mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
-        warnings = make_armature_animate_ready(context, armature_object, self.get_rig_options(), self.fix_orientation)
+        warnings = make_armature_animate_ready(context, armature_object, self.get_rig_options(), self.fix_orientation,
+                                              self.keep_animation)
         for warning in warnings:
             self.report({'WARNING'}, warning)
         info = get_rig_info(armature_object) or {}
@@ -356,6 +389,98 @@ class PSK_OT_rig_reset_controls(Operator):
         return {'FINISHED'}
 
 
+def get_finger_bones(armature_object: Object, sides: set[str] | None = None, deform: bool = True,
+                     controls: bool = True) -> list[str]:
+    """The finger bones of the armature (with or without a rig) and the finger controls of the rig."""
+    armature_data = typing_cast(Armature, armature_object.data)
+    names: list[str] = []
+    if deform:
+        skeleton = skeleton_from_bones([b for b in armature_data.bones if not is_rig_bone(b)])
+        smap = analyze_skeleton(skeleton)
+        for side, arm in smap.arms.items():
+            if sides is None or side in sides:
+                names += [b for bones in arm.fingers.values() for b in bones]
+    if controls:
+        info = get_rig_info(armature_object) or {}
+        for side, hand in info.get('hands', {}).items():
+            if sides is not None and side not in sides:
+                continue
+            names += [hand[k] for k in ('curl', 'spread', 'thumb', 'thumb_pad') if hand.get(k)]
+            fingers = hand.get('fingers', {})
+            names += list(fingers.values()) if isinstance(fingers, dict) else list(fingers)
+    seen = set()
+    return [n for n in names if isinstance(n, str) and n in armature_data.bones and not (n in seen or seen.add(n))]
+
+
+class PSK_OT_rig_select_fingers(Operator):
+    bl_idname = 'psk_rig.select_fingers'
+    bl_label = 'Select Fingers'
+    bl_description = 'Select the finger bones (and the finger controls of the rig) in pose mode, e.g., to clear ' \
+                     'their keys or reset their pose. Shift-click to add to the selection'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    side: EnumProperty(name='Hand', items=(
+        ('ALL', 'Both', 'Both hands'),
+        ('L', 'Left', 'The left hand'),
+        ('R', 'Right', 'The right hand'),
+    ), default='ALL')
+    bones: EnumProperty(name='Bones', items=(
+        ('BOTH', 'Bones & Controls', 'The finger bones and the finger controls'),
+        ('DEFORM', 'Finger Bones', 'The finger bones (the FK fingers)'),
+        ('CONTROLS', 'Finger Controls', 'The curl, spread, slider & thumb controls of the rig'),
+    ), default='BOTH')
+    extend: BoolProperty(name='Extend', default=False, description='Add to the current selection')
+
+    @classmethod
+    def poll(cls, context):
+        return _get_armature(context) is not None
+
+    def invoke(self, context, event):
+        self.extend = event.shift
+        return self.execute(context)
+
+    def execute(self, context):
+        armature_object = _get_armature(context)
+        assert armature_object is not None and context.view_layer
+        sides = None if self.side == 'ALL' else {self.side}
+        names = get_finger_bones(armature_object, sides, self.bones != 'CONTROLS', self.bones != 'DEFORM')
+        if not names:
+            self.report({'WARNING'}, 'No finger bones were found')
+            return {'CANCELLED'}
+        if context.view_layer.objects.active is not armature_object:
+            if context.mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            context.view_layer.objects.active = armature_object
+        armature_object.select_set(True)
+        if armature_object.mode != 'POSE':
+            bpy.ops.object.mode_set(mode='POSE')
+        armature_data = typing_cast(Armature, armature_object.data)
+        wanted = set(names)
+        for pose_bone in armature_object.pose.bones:
+            selected = pose_bone.name in wanted
+            if not selected and self.extend:
+                continue
+            _select_pose_bone(pose_bone, selected)
+        # The selected bones must be visible to be edited.
+        for name in names:
+            bone = armature_data.bones[name]
+            bone.hide = False
+            if bone.collections and not any(c.is_visible for c in bone.collections):
+                bone.collections[0].is_visible = True
+        armature_data.bones.active = armature_data.bones[names[0]]
+        self.report({'INFO'}, f'Selected {len(names)} finger bone(s)')
+        return {'FINISHED'}
+
+
+def _select_pose_bone(pose_bone, select: bool):
+    if hasattr(pose_bone, 'select'):  # Blender 5.0+
+        pose_bone.select = select
+    else:
+        pose_bone.bone.select = select
+        pose_bone.bone.select_head = select
+        pose_bone.bone.select_tail = select
+
+
 class PSK_OT_rig_update(Operator):
     bl_idname = 'psk_rig.update'
     bl_label = 'Update Rig'
@@ -402,6 +527,7 @@ _classes = (
     PSK_OT_rig_bake_ik_to_fk,
     PSK_OT_rig_snap,
     PSK_OT_rig_reset_controls,
+    PSK_OT_rig_select_fingers,
 )
 
 from bpy.utils import register_classes_factory

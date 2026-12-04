@@ -10,7 +10,7 @@ from ..shared.types import PSX_PG_action_export
 from ..shared.compat import action_ensure_channelbag_for_slot, action_ensure_slot, channelbag_ensure_fcurve
 from ..shared.helpers import get_bone_rest_correction, get_bone_original_matrix_local, is_rig_bone
 
-from ..rig.builder import get_rig_info, has_rig, set_rig_property
+from ..rig.builder import action_keys_joint_helpers, get_rig_info, has_rig, set_rig_property
 from ..rig.bake import bake_fk_to_ik, get_action_frame_range
 from .config import PsaConfig, REMOVE_TRACK_LOCATION, REMOVE_TRACK_ROTATION
 from psk_psa_py.psa.reader import PsaReader
@@ -518,6 +518,10 @@ def import_psa(context: Context, psa_reader: PsaReader, armature_object: Object,
                 animation_data.action_slot = saved_slot
             for prop, value in saved_switches.items():
                 set_rig_property(armature_object, prop, value)
+        # Game animations key the joint helper bones (_EX), so let the helpers use those keys.
+        helpers_prop = rig_info.get('joint_helpers_prop')
+        if helpers_prop and any(action_keys_joint_helpers(armature_object, a) for a in actions):
+            set_rig_property(armature_object, helpers_prop, 0.0)
 
     # If the user specifies, store the new animations as strips on a non-contributing NLA track.
     if options.should_stash:
