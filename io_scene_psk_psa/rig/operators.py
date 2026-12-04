@@ -17,7 +17,7 @@ from .bake import (
     _reset_pose_bones,
 )
 from .builder import RigOptions, build_rig, get_rig_info, has_rig, is_rig_outdated, remove_rig, set_rig_property, upgrade_rig, \
-    action_keys_joint_helpers
+    game_keyed_switches
 from .orientation import reorient_armature_bones, skeleton_from_bones
 from .skeleton import analyze_skeleton
 from ..psk.properties import eye_style_items
@@ -125,8 +125,8 @@ def _keep_active_animation(context: Context, armature_object: Object) -> list[st
         return []
     info = get_rig_info(armature_object) or {}
     action = armature_object.animation_data.action
-    if action_keys_joint_helpers(armature_object, action):
-        set_rig_property(armature_object, info['joint_helpers_prop'], 0.0)
+    for prop in game_keyed_switches(armature_object, [action]):
+        set_rig_property(armature_object, prop, 0.0)
     if not info.get('arms') and not info.get('legs') and not info.get('eyes'):
         return []
     start, end = get_action_frame_range(action)

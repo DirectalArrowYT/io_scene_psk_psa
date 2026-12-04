@@ -35,7 +35,7 @@ _FINGER_KEYWORDS = {
 }
 
 _FACE_KEYWORDS = (
-    'brow', 'lid', 'lash', 'mouth', 'lip', 'cheek', 'nose', 'nostril', 'chin', 'jaw', 'tongue', 'teeth', 'tooth',
+    'brow', 'lid', 'lash', 'mouth', 'lip', 'cheek', 'nose', 'nostril', 'chin', 'jaw', 'mandible', 'tongue', 'teeth', 'tooth',
     'ear', 'forehead', 'faceline', 'face', 'eye', 'squint', 'temple', 'smile', 'corner', 'philtrum', 'dimple', 'mentalis',
 )
 
@@ -437,7 +437,9 @@ def _analyze_face(skeleton: Skeleton, result: SkeletonMap):
             result.eyes[side] = name
 
     # Jaw.
-    jaws = [n for n in descendants if 'jaw' in ''.join(_core_tokens(n)) and not _is_helper(n)]
+    # Unreal Engine 5 face rigs (e.g., MetaHuman-style skeletons) call the jaw bone `mandible`.
+    jaws = [n for n in descendants
+            if any(k in ''.join(_core_tokens(n)) for k in ('jaw', 'mandible')) and not _is_helper(n)]
     result.jaw = _pick_best(skeleton, jaws)
 
     excluded = set(result.eyes.values())

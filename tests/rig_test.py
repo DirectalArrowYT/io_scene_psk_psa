@@ -190,6 +190,43 @@ def test_psa_export_scale_keys_round_trip(tmp_path, should_fix_bone_orientation)
         assert _max_difference(_skinning_matrices(armature_object), _skinning_matrices(reimported_object)) < 1e-2, f'Frame {frame}'
 
 
+
+def test_psa_import_resampling_keeps_scale_keys(tmp_path):
+    """Resampling a sequence to the scene's frame rate interpolates the scale keys between scale keys."""
+    from psk_psa_py.psa.writer import write_psa_to_file
+    from io_scene_psk_psa.psa.importer import PsaImportOptions, import_psa
+    sequence_name = _first_sequence_name(SHREK_PSA_FILEPATH)
+    armature_object = _import_psk(SHREK_PSK_FILEPATH)
+    action = _import_sequence(armature_object, SHREK_PSA_FILEPATH, sequence_name)
+    frame_start, frame_end = (int(x) for x in action.frame_range)
+    upper = armature_object.pose.bones['body_l_shoulder_joint']
+    for frame, scale in ((frame_start, 1.0), (frame_end, 1.6)):
+        upper.scale = (scale, scale, scale)
+        upper.keyframe_insert('scale', frame=frame)
+    psa = _build_psa(armature_object, action, sequence_name)
+    filepath = str(tmp_path / 'scaled.psa')
+    write_psa_to_file(psa, filepath, write_scale_keys=True)
+
+    reimported_object = _import_psk(SHREK_PSK_FILEPATH)
+    with PsaReader.from_path(filepath) as psa_reader:
+        sequence_fps = psa_reader.sequences[sequence_name].fps
+    bpy.context.scene.render.fps = int(sequence_fps * 1.5) + 1
+    options = PsaImportOptions(sequence_names=[sequence_name], fps_source='SCENE', should_bake_to_rig=False)
+    options.action_name_prefix = 'resampled_'
+    with PsaReader.from_path(filepath) as psa_reader:
+        import_psa(bpy.context, psa_reader, reimported_object, options)
+    resampled = bpy.data.actions['resampled_' + sequence_name]
+    scale_values = {}
+    for fcurve in resampled.layers[0].strips[0].channelbags[0].fcurves:
+        if fcurve.data_path.endswith('.scale'):
+            bone = fcurve.data_path[12:fcurve.data_path.index('"]')]
+            scale_values.setdefault(bone, []).extend(k.co.y for k in fcurve.keyframe_points)
+    assert scale_values, 'No scale keys were imported.'
+    assert len(scale_values[upper.name]) > 2 * (frame_end - frame_start + 1), 'The sequence was not resampled.'
+    for bone, values in scale_values.items():
+        low, high = (1.0, 1.6) if bone == upper.name else (1.0, 1.0)
+        assert all(low - 1e-3 <= v <= high + 1e-3 for v in values), f'{bone}: {min(values)}..{max(values)}'
+
 @pytest.mark.parametrize('filepath', [SHREK_PSK_FILEPATH, SARGE_FILEPATH, UE_MANNEQUIN_FILEPATH])
 def test_animate_ready_rig(filepath):
     armature_object = _import_psk(filepath, should_make_animate_ready=True)

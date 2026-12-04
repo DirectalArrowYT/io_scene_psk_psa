@@ -101,6 +101,13 @@ class PSK_PT_rig(Panel):
             box.label(text='Joint Helpers (_EX)', icon='CONSTRAINT_BONE')
             box.prop(armature_object, f'["{helpers_prop}"]', text='Follow Joints', slider=True)
 
+        # Lips that follow the jaw.
+        jaw_follow = info.get('jaw_follow')
+        if jaw_follow and jaw_follow['prop'] in armature_object:
+            box = layout.box()
+            box.label(text='Lips', icon='CONSTRAINT_BONE')
+            box.prop(armature_object, f'["{jaw_follow["prop"]}"]', text='Follow Jaw', slider=True)
+
         # Bone collections.
         armature_data = armature_object.data
         box = layout.box()

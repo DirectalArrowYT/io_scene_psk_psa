@@ -21,7 +21,7 @@ from typing import cast as typing_cast
 
 import bpy
 from bpy.types import Armature, Context, Object, PoseBone, Constraint
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 from ..shared.helpers import RIG_BONE_PROPERTY, is_rig_bone
 from .orientation import _orientation_matrix, BoneOrientation, get_palm_side_vector, _limb_bend_vector, skeleton_from_bones
@@ -69,6 +69,12 @@ FOOT_ROLL_ANGLE = math.radians(60.0)
 FOOT_ROLL_MAX_ANGLE = math.radians(90.0)
 JAW_OPEN_ANGLE = math.radians(30.0)
 JAW_SIDE_ANGLE = math.radians(10.0)
+# Lip bones that aren't children of the jaw (e.g., Unreal Engine 5 face rigs, where the game moves the lower lip with
+# the `mandible` at runtime) follow the jaw: the lower lip fully, the mouth corners mostly. Measured from game
+# animations that key them (Invincible VS): the lower lip follows the jaw by 1.0-1.5, the corners by about 1.0, with
+# the rest of the motion coming from expressions.
+JAW_FOLLOW_PROPERTY = 'jaw_follow'
+JAW_FOLLOW_CORNER = 0.75
 
 
 class RigOptions:
@@ -610,16 +616,17 @@ def _build_joint_helpers(skeleton: Skeleton, smap: SkeletonMap, rest: dict, leng
     constraint_jobs.append(('joint_helpers', joint_helpers_job))
 
 
-def _action_keys_bones(action, names: set[str]) -> bool:
-    """Whether the action rotates any of the bones away from rest."""
+def _action_keys_bones(action, names: set[str], channel: str = 'rotation_quaternion') -> bool:
+    """Whether the action rotates (or, with `channel='location'`, moves) any of the bones away from rest."""
     for layer in action.layers:
         for strip in layer.strips:
             for channelbag in strip.channelbags:
                 for fcurve in channelbag.fcurves:
                     path = fcurve.data_path
-                    if not path.startswith('pose.bones["') or not path.endswith('.rotation_quaternion'):
+                    if not path.startswith('pose.bones["') or not path.endswith(f'.{channel}'):
                         continue
-                    if fcurve.array_index == 0 or path[12:path.index('"]')] not in names:
+                    if (channel == 'rotation_quaternion' and fcurve.array_index == 0) or \
+                            path[12:path.index('"]')] not in names:
                         continue
                     if any(abs(k.co.y) > 1e-3 for k in fcurve.keyframe_points):
                         return True
@@ -634,6 +641,22 @@ def action_keys_joint_helpers(armature_object: Object, action) -> bool:
     info = get_rig_info(armature_object) or {}
     helpers = {h for item in info.get('joint_helpers', []) for h in item['helpers']}
     return bool(info.get('joint_helpers_prop') and helpers and action is not None and _action_keys_bones(action, helpers))
+
+
+def game_keyed_switches(armature_object: Object, actions) -> list[str]:
+    """
+    The rig switches to turn off because the actions have their own animation for the bones the switches drive (e.g.,
+    game animations key the joint helpers & the lips that the game moves with the jaw).
+    """
+    info = get_rig_info(armature_object) or {}
+    actions = [a for a in actions if a is not None]
+    switches = []
+    if any(action_keys_joint_helpers(armature_object, a) for a in actions):
+        switches.append(info['joint_helpers_prop'])
+    follow = info.get('jaw_follow')
+    if follow and any(_action_keys_bones(a, set(follow['bones']), 'location') for a in actions):
+        switches.append(follow['prop'])
+    return switches
 
 
 def _assign_joint_helper_collection(armature_data: Armature, info: dict, collections: dict):
@@ -1667,6 +1690,48 @@ def _build_face(skeleton: Skeleton, smap: SkeletonMap, rest: dict, lengths: dict
                                       to_values_min=Vector((0.0, 0.0, 0.0)),
                                       to_values_max=Vector((0.0, 0.0, side_sign * JAW_SIDE_ANGLE)))
         constraint_jobs.append(('additive', jaw_job))
+
+        # Lips that aren't children of the jaw follow it.
+        mouth_all = face.upper_mouth + face.lower_mouth
+        follow = {n: 1.0 for n in face.lower_mouth}
+        for side_sign_lateral in (1.0, -1.0):
+            sided = [n for n in mouth_all if lateral(skeleton.head(n)) * side_sign_lateral > face_unit * 0.1]
+            if sided:
+                follow[max(sided, key=lambda n: abs(lateral(skeleton.head(n))))] = JAW_FOLLOW_CORNER
+        follow = {n: w for n, w in follow.items() if n in rest and not skeleton.is_ancestor(jaw, n)}
+        # Only when the lower lip itself is detached from the jaw: rigs that parent the lower lip to the jaw keep the
+        # other mouth bones independent on purpose.
+        if follow and any(n in follow for n in face.lower_mouth):
+            info['jaw_follow'] = {'prop': JAW_FOLLOW_PROPERTY, 'bones': sorted(follow)}
+            if JAW_FOLLOW_PROPERTY not in info.setdefault('properties', []):
+                info['properties'].append(JAW_FOLLOW_PROPERTY)
+            pivot = jaw_rest.translation
+            axes = {'X': jaw_rest.col[0].xyz.normalized(), 'Z': jaw_rest.col[2].xyz.normalized()}
+            motions = []
+            for axis, angle in (('X', open_sign * JAW_OPEN_ANGLE), ('Z', side_sign * JAW_SIDE_ANGLE)):
+                turn = Matrix.Rotation(angle, 3, axes[axis])
+                for bone, weight in follow.items():
+                    bone_rest = rest[bone].to_3x3().normalized()
+                    head_position = rest[bone].translation
+                    offset = (pivot + turn @ (head_position - pivot) - head_position) * weight
+                    local_offset = bone_rest.inverted() @ offset
+                    local_turn = (bone_rest.inverted() @ turn @ bone_rest).to_quaternion()
+                    local_turn = Quaternion().slerp(local_turn, weight).to_euler('XYZ')
+                    motions.append((bone, axis, angle, local_offset, Vector(local_turn)))
+
+            def jaw_follow_job(pose, jaw=jaw, motions=motions):
+                _ensure_float_property(armature_object, JAW_FOLLOW_PROPERTY, 1.0, 0.0, 1.0,
+                                       'Lips follow the jaw: 1 = follow the jaw, 0 = use their keys')
+                for bone, axis, angle, offset, turn in motions:
+                    for map_to, value in (('LOCATION', offset), ('ROTATION', turn)):
+                        lo, hi, at_lo, at_hi = 0.0, angle, Vector(), value
+                        if angle < 0.0:
+                            lo, hi, at_lo, at_hi = angle, 0.0, value, Vector()
+                        c = _add_transform_constraint(armature_object, pose[bone], jaw, f'Jaw Follow {axis}',
+                                                      map_from='ROTATION', from_axis=axis, from_range=(lo, hi),
+                                                      map_to=map_to, to_values_min=at_lo, to_values_max=at_hi)
+                        _add_driver(c, 'influence', armature_object, JAW_FOLLOW_PROPERTY)
+            constraint_jobs.append(('additive', jaw_follow_job))
 
     # Cheeks (per side): translation moves the cheek bones, forward pushes them out (puff).
     for side, sign in (('L', 1.0), ('R', -1.0)):
