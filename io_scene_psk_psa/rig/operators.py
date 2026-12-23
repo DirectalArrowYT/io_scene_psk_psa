@@ -7,7 +7,9 @@ from bpy.types import Armature, Context, Object, Operator
 from mathutils import Quaternion, Vector
 
 from ..shared.helpers import get_bone_rest_correction, is_rig_bone
+from .actions import get_action_users, get_armature_channelbags, make_actions_single_user
 from .bake import (
+    bake_clips,
     bake_fk_to_ik,
     bake_ik_to_fk,
     get_action_frame_range,
@@ -34,7 +36,7 @@ def _get_armature(context: Context) -> Object | None:
 
 def _convert_actions_for_new_orientation(armature_object: Object, old_corrections: dict[str, Quaternion | None]):
     """
-    Converts the pose-bone animation of all the actions that animate the armature after the bones have been
+    Converts the pose-bone animation of the actions that belong to the armature after the bones have been
     re-oriented, so that the animations look the same as before.
     """
     armature_data = typing_cast(Armature, armature_object.data)
@@ -49,52 +51,50 @@ def _convert_actions_for_new_orientation(armature_object: Object, old_correction
     if not changes:
         return 0
     converted = 0
-    for action in bpy.data.actions:
-        for layer in action.layers:
-            for strip in layer.strips:
-                for channelbag in strip.channelbags:
-                    for name, change in changes.items():
-                        prefix = f'pose.bones["{name}"].'
-                        curves = {}
-                        for fcurve in channelbag.fcurves:
-                            if fcurve.data_path.startswith(prefix):
-                                curves[(fcurve.data_path[len(prefix):], fcurve.array_index)] = fcurve
-                        if not curves:
-                            continue
-                        times = sorted({k.co.x for f in curves.values() for k in f.keyframe_points})
-                        c = change
-                        ci = change.inverted()
-                        m = ci.to_matrix()
-                        new_values: dict[tuple[str, int], list[float]] = {key: [] for key in curves}
-                        for t in times:
-                            def value(prop, index, default):
-                                f = curves.get((prop, index))
-                                return f.evaluate(t) if f is not None else default
-                            q = Quaternion([value('rotation_quaternion', i, d) for i, d in enumerate((1.0, 0.0, 0.0, 0.0))])
-                            loc = Vector([value('location', i, 0.0) for i in range(3)])
-                            scale = Vector([value('scale', i, 1.0) for i in range(3)])
-                            q = ci @ q @ c
-                            loc = ci @ loc
-                            scale = Vector(sum(m[i][j] ** 2 * scale[j] for j in range(3)) for i in range(3))
-                            for (prop, index) in curves:
-                                match prop:
-                                    case 'rotation_quaternion':
-                                        new_values[(prop, index)].append(q[index])
-                                    case 'location':
-                                        new_values[(prop, index)].append(loc[index])
-                                    case 'scale':
-                                        new_values[(prop, index)].append(scale[index])
-                        for key, fcurve in curves.items():
-                            if key[0] not in ('rotation_quaternion', 'location', 'scale'):
-                                continue
-                            # Ensure that every channel has a key at each of the times.
-                            fcurve.keyframe_points.clear()
-                            fcurve.keyframe_points.add(len(times))
-                            for i, (t, v) in enumerate(zip(times, new_values[key])):
-                                fcurve.keyframe_points[i].co = (t, v)
-                                fcurve.keyframe_points[i].interpolation = 'LINEAR'
-                            fcurve.update()
-                        converted += 1
+    make_actions_single_user(armature_object)
+    for channelbag in get_armature_channelbags(armature_object, claim=True):
+        for name, change in changes.items():
+            prefix = f'pose.bones["{name}"].'
+            curves = {}
+            for fcurve in channelbag.fcurves:
+                if fcurve.data_path.startswith(prefix):
+                    curves[(fcurve.data_path[len(prefix):], fcurve.array_index)] = fcurve
+            if not curves:
+                continue
+            times = sorted({k.co.x for f in curves.values() for k in f.keyframe_points})
+            c = change
+            ci = change.inverted()
+            m = ci.to_matrix()
+            new_values: dict[tuple[str, int], list[float]] = {key: [] for key in curves}
+            for t in times:
+                def value(prop, index, default):
+                    f = curves.get((prop, index))
+                    return f.evaluate(t) if f is not None else default
+                q = Quaternion([value('rotation_quaternion', i, d) for i, d in enumerate((1.0, 0.0, 0.0, 0.0))])
+                loc = Vector([value('location', i, 0.0) for i in range(3)])
+                scale = Vector([value('scale', i, 1.0) for i in range(3)])
+                q = ci @ q @ c
+                loc = ci @ loc
+                scale = Vector(sum(m[i][j] ** 2 * scale[j] for j in range(3)) for i in range(3))
+                for (prop, index) in curves:
+                    match prop:
+                        case 'rotation_quaternion':
+                            new_values[(prop, index)].append(q[index])
+                        case 'location':
+                            new_values[(prop, index)].append(loc[index])
+                        case 'scale':
+                            new_values[(prop, index)].append(scale[index])
+            for key, fcurve in curves.items():
+                if key[0] not in ('rotation_quaternion', 'location', 'scale'):
+                    continue
+                # Ensure that every channel has a key at each of the times.
+                fcurve.keyframe_points.clear()
+                fcurve.keyframe_points.add(len(times))
+                for i, (t, v) in enumerate(zip(times, new_values[key])):
+                    fcurve.keyframe_points[i].co = (t, v)
+                    fcurve.keyframe_points[i].interpolation = 'LINEAR'
+                fcurve.update()
+            converted += 1
     return converted
 
 
@@ -111,30 +111,27 @@ def make_armature_animate_ready(context: Context, armature_object: Object, optio
     result = build_rig(context, armature_object, options)
     warnings.extend(result.warnings)
     if keep_animation:
-        warnings.extend(_keep_active_animation(context, armature_object))
+        warnings.extend(_keep_animation(context, armature_object))
     return warnings
 
 
-def _keep_active_animation(context: Context, armature_object: Object) -> list[str]:
+def _keep_animation(context: Context, armature_object: Object) -> list[str]:
     """
     The controls of a new rig are at rest and the IK switches are on, which would override the animation the armature
-    already has. Keys the controls to match the active action, and lets the joint helper bones keep their own keys if
-    the action has them (e.g., game animations).
+    already has. Keys the controls to match the active action & the actions of the NLA strips, and lets the joint helper
+    bones keep their own keys if the actions have them (e.g., game animations).
     """
-    if armature_object.animation_data is None or armature_object.animation_data.action is None:
+    if not get_action_users(armature_object):
         return []
     info = get_rig_info(armature_object) or {}
-    action = armature_object.animation_data.action
-    for prop in game_keyed_switches(armature_object, [action]):
+    for prop in game_keyed_switches(armature_object, [user.action for user in get_action_users(armature_object)]):
         set_rig_property(armature_object, prop, 0.0)
     if not info.get('arms') and not info.get('legs') and not info.get('eyes'):
         return []
-    start, end = get_action_frame_range(action)
-    try:
-        bake_fk_to_ik(context, armature_object, start, end)
-    except RuntimeError as e:
-        return [f'Could not key the controls to the animation: {e}']
-    return []
+
+    _, errors = bake_clips(context, armature_object, lambda start, end, times: bake_fk_to_ik(
+        context, armature_object, start, end, extra_frames=times))
+    return [f'Could not key the controls to the animation "{error}"' for error in errors]
 
 
 class RigOptionsMixin:
@@ -182,7 +179,7 @@ class PSK_OT_rig_make_animate_ready(Operator, RigOptionsMixin):
                                               'Required for IK. Existing actions are converted automatically')
 
     keep_animation: BoolProperty(name='Keep Animation', default=True,
-                                 description='Key the IK & eye controls to match the active action (Bake FK → IK), '
+                                 description='Key the IK & eye controls to match the active action and the NLA strips (Bake FK → IK), '
                                              'and let the joint helper bones keep their keys if the action has them')
 
     @classmethod
@@ -276,8 +273,8 @@ class _BakeOperatorMixin:
         obj = _get_armature(context)
         if obj is None or not has_rig(obj):
             return False
-        if obj.animation_data is None or obj.animation_data.action is None:
-            cls.poll_message_set('The armature has no active action')
+        if not get_action_users(obj):
+            cls.poll_message_set('The armature has no active action or NLA strips')
             return False
         return True
 
@@ -285,6 +282,15 @@ class _BakeOperatorMixin:
         if self.frame_range_source == 'SCENE':
             return context.scene.frame_start, context.scene.frame_end
         return get_action_frame_range(armature_object.animation_data.action)
+
+    def bake(self, context, armature_object: Object, bake) -> int:
+        """Bakes the active action, or all the actions of the NLA strips if there is no active action."""
+        if armature_object.animation_data.action is not None:
+            return bake(*self.get_frame_range(context, armature_object), ())
+        count, errors = bake_clips(context, armature_object, bake)
+        for error in errors:
+            self.report({'WARNING'}, error)
+        return count
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self)
@@ -303,10 +309,10 @@ class PSK_OT_rig_bake_fk_to_ik(Operator, _BakeOperatorMixin):
         armature_object = _get_armature(context)
         assert armature_object is not None
         info = get_rig_info(armature_object)
-        start, end = self.get_frame_range(context, armature_object)
         try:
-            count = bake_fk_to_ik(context, armature_object, start, end, _limbs_from_item(info, self.limbs),
-                                  self.include_eyes, self.reset_additive_controls)
+            count = self.bake(context, armature_object, lambda start, end, times: bake_fk_to_ik(
+                context, armature_object, start, end, _limbs_from_item(info, self.limbs), self.include_eyes,
+                self.reset_additive_controls, times))
         except RuntimeError as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
@@ -330,10 +336,10 @@ class PSK_OT_rig_bake_ik_to_fk(Operator, _BakeOperatorMixin):
         armature_object = _get_armature(context)
         assert armature_object is not None
         info = get_rig_info(armature_object)
-        start, end = self.get_frame_range(context, armature_object)
         try:
-            count = bake_ik_to_fk(context, armature_object, start, end, _limbs_from_item(info, self.limbs),
-                                  self.include_eyes, self.include_additive, self.clear_controls)
+            count = self.bake(context, armature_object, lambda start, end, _: bake_ik_to_fk(
+                context, armature_object, start, end, _limbs_from_item(info, self.limbs), self.include_eyes,
+                self.include_additive, self.clear_controls))
         except RuntimeError as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}

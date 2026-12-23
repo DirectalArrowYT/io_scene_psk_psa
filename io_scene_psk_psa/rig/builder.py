@@ -23,6 +23,7 @@ import bpy
 from bpy.types import Armature, Context, Object, PoseBone, Constraint
 from mathutils import Matrix, Quaternion, Vector
 
+from .actions import get_armature_channelbags
 from ..shared.helpers import RIG_BONE_PROPERTY, is_rig_bone
 from .orientation import _orientation_matrix, BoneOrientation, get_palm_side_vector, _limb_bend_vector, skeleton_from_bones
 from .skeleton import Skeleton, SkeletonMap, analyze_skeleton, _is_helper
@@ -820,39 +821,37 @@ def _upgrade_ik_scale(armature_object: Object, info: dict):
 _OLD_FINGER_CONTROL = re.compile(rf'^{re.escape(CTRL)}(fingers|finger_([a-z]+))(\..+)?$')
 
 
-def _convert_finger_control_keys(conversions: dict[tuple[str, str, int], tuple[str, float, float]], old_controls: set[str]):
+def _convert_finger_control_keys(conversions: dict[tuple[str, str, int], tuple[str, float, float]], old_controls: set[str],
+                                 armature_object: Object):
     """
-    Moves the keys of the old finger controls (scale to curl, rotate to spread) onto the finger sliders, in all the
-    actions. `conversions` maps (old bone, property, index) to (slider bone, factor, offset) for its Y location; all
-    the other keys of the old controls are removed.
+    Moves the keys of the old finger controls (scale to curl, rotate to spread) onto the finger sliders, in the
+    actions of the armature. `conversions` maps (old bone, property, index) to (slider bone, factor, offset) for its Y
+    location; all the other keys of the old controls are removed.
     """
     pattern = re.compile(r'^pose\.bones\["(.+)"\]\.(\w+)$')
-    for action in bpy.data.actions:
-        for layer in action.layers:
-            for strip in layer.strips:
-                for channelbag in strip.channelbags:
-                    to_convert = []
-                    for fcurve in list(channelbag.fcurves):
-                        match = pattern.match(fcurve.data_path)
-                        if match is None or match.group(1) not in old_controls:
-                            continue
-                        conversion = conversions.get((match.group(1), match.group(2), fcurve.array_index))
-                        if conversion is None:
-                            channelbag.fcurves.remove(fcurve)
-                        else:
-                            to_convert.append((fcurve, conversion))
-                    for fcurve, (name, factor, offset) in to_convert:
-                        fcurve.data_path = f'pose.bones["{name}"].location'
-                        fcurve.array_index = 1
-                        for keyframe in fcurve.keyframe_points:
-                            keyframe.co.y = keyframe.co.y * factor + offset
-                            keyframe.handle_left.y = keyframe.handle_left.y * factor + offset
-                            keyframe.handle_right.y = keyframe.handle_right.y * factor + offset
-                        fcurve.update()
-                        try:
-                            fcurve.group = channelbag.groups.get(name) or channelbag.groups.new(name)
-                        except (AttributeError, RuntimeError, TypeError):
-                            pass
+    for channelbag in get_armature_channelbags(armature_object):
+        to_convert = []
+        for fcurve in list(channelbag.fcurves):
+            match = pattern.match(fcurve.data_path)
+            if match is None or match.group(1) not in old_controls:
+                continue
+            conversion = conversions.get((match.group(1), match.group(2), fcurve.array_index))
+            if conversion is None:
+                channelbag.fcurves.remove(fcurve)
+            else:
+                to_convert.append((fcurve, conversion))
+        for fcurve, (name, factor, offset) in to_convert:
+            fcurve.data_path = f'pose.bones["{name}"].location'
+            fcurve.array_index = 1
+            for keyframe in fcurve.keyframe_points:
+                keyframe.co.y = keyframe.co.y * factor + offset
+                keyframe.handle_left.y = keyframe.handle_left.y * factor + offset
+                keyframe.handle_right.y = keyframe.handle_right.y * factor + offset
+            fcurve.update()
+            try:
+                fcurve.group = channelbag.groups.get(name) or channelbag.groups.new(name)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
 
 
 def _upgrade_hand_and_foot_controls(context: Context, armature_object: Object, info: dict):
@@ -938,7 +937,7 @@ def _upgrade_hand_and_foot_controls(context: Context, armature_object: Object, i
             conversions[(name, 'rotation_euler', 2)] = (hand['spread'], travel / FINGER_SPREAD_MAX_ANGLE, 0.0)
         elif hand['fingers'].get(match.group(2)):
             conversions[(name, 'scale', 1)] = (hand['fingers'][match.group(2)], -travel, travel)
-    _convert_finger_control_keys(conversions, set(old_controls))
+    _convert_finger_control_keys(conversions, set(old_controls), armature_object)
     for (old_name, prop, _), (new_name, factor, offset) in conversions.items():
         if old_name in old_pose and new_name in pose:
             value = old_pose[old_name][0 if prop == 'scale' else 1]
@@ -1006,15 +1005,12 @@ def remove_rig(context: Context, armature_object: Object):
 
     # F-Curves of the rig bones & properties in all the actions that animate this armature.
     rig_properties = set(info.get('properties', []))
-    for action in bpy.data.actions:
-        for layer in action.layers:
-            for strip in layer.strips:
-                for channelbag in strip.channelbags:
-                    for fcurve in list(channelbag.fcurves):
-                        path = fcurve.data_path
-                        if any(f'pose.bones["{n}"]' in path for n in rig_bone_names) or \
-                                any(path == f'["{p}"]' for p in rig_properties):
-                            channelbag.fcurves.remove(fcurve)
+    for channelbag in get_armature_channelbags(armature_object):
+        for fcurve in list(channelbag.fcurves):
+            path = fcurve.data_path
+            if any(f'pose.bones["{n}"]' in path for n in rig_bone_names) or \
+                    any(path == f'["{p}"]' for p in rig_properties):
+                channelbag.fcurves.remove(fcurve)
 
     # Bones.
     if rig_bone_names:

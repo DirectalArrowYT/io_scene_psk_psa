@@ -593,11 +593,12 @@ def test_animate_ready_update_rig_converts_finger_keys():
         for frame, value in enumerate(values):
             fcurve.keyframe_points.insert(frame, value)
     travel = 0.5
+    armature_object = bpy.data.objects.new('Armature', bpy.data.armatures.new('Armature'))
     _convert_finger_control_keys({
         ('CTRL-fingers.L', 'scale', 1): ('CTRL-fingers_curl.L', -travel, travel),
         ('CTRL-fingers.L', 'rotation_euler', 2): ('CTRL-fingers_spread.L', travel / FINGER_SPREAD_MAX_ANGLE, 0.0),
         ('CTRL-finger_index.L', 'scale', 1): ('CTRL-finger_index.L', -travel, travel),
-    }, {'CTRL-fingers.L', 'CTRL-finger_index.L'})
+    }, {'CTRL-fingers.L', 'CTRL-finger_index.L'}, armature_object)
     keys = {(fcurve.data_path, fcurve.array_index): [round(k.co.y, 5) for k in fcurve.keyframe_points]
             for fcurve in channelbag.fcurves}
     assert keys == {
@@ -624,6 +625,85 @@ def test_make_animate_ready_converts_existing_actions():
     bpy.context.scene.frame_set(3)
     after = _skinning_matrices(armature_object)
     assert _max_difference({n: before[n] for n in after}, after) < 1e-3
+
+
+def _put_in_nla(armature_object, action, start: int, scale: float, animated_time: bool = False):
+    """Plays the action from an NLA strip only, like the files that have several clips one after the other."""
+    animation_data = armature_object.animation_data
+    slot = action.slots[0]
+    animation_data.action = None
+    strip = animation_data.nla_tracks.new().strips.new(action.name, start, action)
+    strip.action_slot = slot
+    strip.scale = scale
+    if animated_time:
+        strip.use_animated_time = True
+        first, last = action.frame_range
+        for frame, time in ((start, first), (start + 4, first + 1.3), (start + 9, last)):
+            strip.strip_time = time
+            strip.keyframe_insert('strip_time', frame=frame)
+    return strip
+
+
+def _poses(armature_object, frames):
+    poses = []
+    for frame in frames:
+        bpy.context.scene.frame_set(frame)
+        poses.append(_skinning_matrices(armature_object))
+    return poses
+
+
+@pytest.mark.parametrize('animated_time', [False, True])
+def test_make_animate_ready_keeps_nla_strips(animated_time):
+    """The clips of the NLA strips keep playing the same after adding a rig, also between their keys."""
+    sequence_name = _first_sequence_name(SHREK_PSA_FILEPATH)
+    armature_object = _import_psk(SHREK_PSK_FILEPATH, should_fix_bone_orientation=False)
+    action = _import_sequence(armature_object, SHREK_PSA_FILEPATH, sequence_name)
+    strip = _put_in_nla(armature_object, action, 5, 1.37, animated_time)
+    frames = range(5, int(min(strip.frame_end, 15)))
+    before = _poses(armature_object, frames)
+    bpy.context.view_layer.objects.active = armature_object
+    assert bpy.ops.psk_rig.make_animate_ready() == {'FINISHED'}
+    assert armature_object.animation_data.action is None and armature_object.animation_data.use_nla
+    assert armature_object['ik_arm_L'] == 1.0
+    for frame, a, b in zip(frames, before, _poses(armature_object, frames)):
+        assert _max_difference(a, {n: b[n] for n in a}) < 0.05, f'Frame {frame}'
+
+    # The clips of the strips can be baked back without an active action, and the rig removed.
+    assert bpy.ops.psk_rig.bake_ik_to_fk() == {'FINISHED'}
+    assert armature_object['ik_arm_L'] == 0.0
+    assert bpy.ops.psk_rig.remove() == {'FINISHED'}
+    for frame, a, b in zip(frames, before, _poses(armature_object, frames)):
+        assert _max_difference(a, {n: b[n] for n in a}) < 0.05, f'Frame {frame}'
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_make_animate_ready_leaves_other_armatures_alone(shared):
+    """Characters often have the same bone names, but a rig on one must not change the animation of the other."""
+    sequence_name = _first_sequence_name(SHREK_PSA_FILEPATH)
+    first = _import_psk(SHREK_PSK_FILEPATH, should_fix_bone_orientation=False)
+    second = _import_psk(SHREK_PSK_FILEPATH, should_fix_bone_orientation=False)
+    action = _import_sequence(first, SHREK_PSA_FILEPATH, sequence_name)
+    if shared:
+        animation_data = second.animation_data_create()
+        animation_data.action = action
+        animation_data.action_slot = action.slots[0]
+    else:
+        _import_sequence(second, SHREK_PSA_FILEPATH, sequence_name)
+    before = _poses(first, (0, 3)), _poses(second, (0, 3))
+    for rigged in (first, second):
+        bpy.context.view_layer.objects.active = rigged
+        assert bpy.ops.psk_rig.make_animate_ready() == {'FINISHED'}
+        for obj, poses in zip((first, second), before):
+            for a, b in zip(poses, _poses(obj, (0, 3))):
+                assert _max_difference(a, {n: b[n] for n in a}) < 0.05, f'{obj.name} after {rigged.name}'
+
+    # Neither must removing it: the controls of the other armature keep their keys.
+    bpy.context.view_layer.objects.active = first
+    assert bpy.ops.psk_rig.bake_ik_to_fk() == {'FINISHED'}
+    assert bpy.ops.psk_rig.remove() == {'FINISHED'}
+    for obj, poses in zip((first, second), before):
+        for a, b in zip(poses, _poses(obj, (0, 3))):
+            assert _max_difference(a, {n: b[n] for n in a}) < 0.05, f'{obj.name} after removing the rig'
 
 
 def _write_png(path: Path, color=(1.0, 0.0, 0.0, 1.0)):

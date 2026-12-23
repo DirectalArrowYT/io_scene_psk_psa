@@ -9,6 +9,7 @@ from bpy.types import Action, Armature, Context, Object
 from mathutils import Matrix, Quaternion
 
 from ..shared.compat import action_ensure_channelbag_for_slot, action_ensure_slot, channelbag_ensure_fcurve
+from .actions import get_action_users
 from .builder import CONSTRAINT_PREFIX, get_rig_info, set_rig_property, upgrade_rig
 from .orientation import _limb_bend_vector
 
@@ -391,12 +392,20 @@ def get_action_frame_range(action: Action) -> tuple[int, int]:
     return int(round(start)), int(round(end))
 
 
+def _set_scene_frame(scene, frame: float):
+    whole = math.floor(frame)
+    scene.frame_set(whole, subframe=frame - whole)
+
+
 def bake_fk_to_ik(context: Context, armature_object: Object, frame_start: int, frame_end: int,
                   limbs: list[tuple[str, str, dict]] | None = None, include_eyes: bool = True,
-                  reset_additive_controls: bool = True) -> int:
+                  reset_additive_controls: bool = True, extra_frames: Iterable[float] = ()) -> int:
     """
     Keys the IK (and eye) controls so that they match the FK animation of the active action over the frame range,
     and switches the limbs to IK. Returns the number of frames baked.
+
+    The controls are also keyed at the `extra_frames` in the range (e.g., the times between the frames that a
+    time-scaled NLA strip shows), where the interpolated controls would not match the interpolated FK animation.
     """
     limbs = _upgraded_limbs(armature_object, limbs)
     info = get_rig_info(armature_object)
@@ -409,6 +418,13 @@ def bake_fk_to_ik(context: Context, armature_object: Object, frame_start: int, f
     if limbs is None:
         limbs = get_rig_limbs(info)
 
+    frames = [float(frame) for frame in range(frame_start, frame_end + 1)]
+    for frame in sorted(extra_frames):
+        # Times next to a key that already exists are left out.
+        if frame_start < frame < frame_end and abs(frame - round(frame)) > 1e-3:
+            frames.append(frame)
+    frames = sorted(set(frames))
+
     scene = context.scene
     saved_frame = scene.frame_current, scene.frame_subframe
     samples: dict[str, list[tuple[float, Matrix]]] = {}
@@ -418,23 +434,23 @@ def bake_fk_to_ik(context: Context, armature_object: Object, frame_start: int, f
 
     twist_names = [limb[k] for _, _, limb in limbs for k in ('twist', 'lower_twist') if limb.get(k)]
     length_samples: dict[str, list[tuple[float, float]]] = {}
-    fk_upper_matrices: dict[int, dict[str, Matrix]] = {}
+    fk_upper_matrices: dict[float, dict[str, Matrix]] = {}
     with _DisabledArmatureModifiers(armature_object):
         # Pass 1: Match the IK controls to the FK pose.
         with _MutedRigConstraints(armature_object):
-            for frame in range(frame_start, frame_end + 1):
-                scene.frame_set(frame)
+            for frame in frames:
+                _set_scene_frame(scene, frame)
                 bases, lengths = compute_ik_controls_from_fk(armature_object, info, limbs, include_eyes)
                 for name, basis in bases.items():
-                    samples.setdefault(name, []).append((float(frame), basis))
+                    samples.setdefault(name, []).append((frame, basis))
                 for name, value in lengths.items():
-                    length_samples.setdefault(name, []).append((float(frame), value))
+                    length_samples.setdefault(name, []).append((frame, value))
                 fk_upper_matrices[frame] = {limb[k]: armature_object.pose.bones[limb[k]].matrix.copy()
                                             for _, _, limb in limbs for k in ('upper', 'lower')}
         _write_property_keys(action, slot, armature_object, length_samples)
         # The twist controls are keyed at rest for the first pass.
         for name in twist_names:
-            samples[name] = [(float(frame), Matrix.Identity(4)) for frame in range(frame_start, frame_end + 1)]
+            samples[name] = [(frame, Matrix.Identity(4)) for frame in frames]
         _write_bone_keys(action, slot, armature_object, samples)
         for kind, side, limb in limbs:
             set_rig_property(armature_object, limb['prop'], 1.0)
@@ -442,10 +458,10 @@ def bake_fk_to_ik(context: Context, armature_object: Object, frame_start: int, f
         # Pass 2: Match the twist of the IK chains to the FK animation.
         if twist_names:
             twist_samples: dict[str, list[tuple[float, Matrix]]] = {name: [] for name in twist_names}
-            for frame in range(frame_start, frame_end + 1):
-                scene.frame_set(frame)
+            for frame in frames:
+                _set_scene_frame(scene, frame)
                 for name, basis in compute_twists(armature_object, fk_upper_matrices[frame], limbs).items():
-                    twist_samples[name].append((float(frame), basis))
+                    twist_samples[name].append((frame, basis))
             _write_bone_keys(action, slot, armature_object, twist_samples)
 
     scene.frame_set(saved_frame[0], subframe=saved_frame[1])
@@ -472,7 +488,73 @@ def bake_fk_to_ik(context: Context, armature_object: Object, frame_start: int, f
         set_rig_property(armature_object, eyes['prop'], 1.0)
 
     scene.frame_set(saved_frame[0], subframe=saved_frame[1])
-    return frame_end - frame_start + 1
+    return len(frames)
+
+
+def get_strip_action_times(strip) -> list[float]:
+    """The times of the action that an NLA strip shows on the frames of the scene."""
+    if strip.type != 'CLIP':
+        return []
+    frames = range(math.ceil(strip.frame_start), math.floor(strip.frame_end) + 1)
+    if strip.use_animated_time:
+        # e.g., a move with slow motion or hit stops: the time of the action is animated.
+        fcurve = strip.fcurves.find('strip_time')
+        return [fcurve.evaluate(frame) for frame in frames] if fcurve is not None else []
+    if strip.scale <= 0.0:
+        return []
+    length = strip.action_frame_end - strip.action_frame_start
+    times = []
+    for frame in frames:
+        time = (frame - strip.frame_start) / strip.scale
+        if length > 0.0 and time > length:
+            time %= length  # Repeated strips.
+        times.append(strip.action_frame_end - time if strip.use_reverse else strip.action_frame_start + time)
+    return times
+
+
+def bake_clips(context: Context, armature_object: Object, bake) -> tuple[int, list[str]]:
+    """
+    Calls `bake(frame_start, frame_end, extra_frames)` for each action that the armature plays (the active action and
+    the actions of the NLA strips), with that action as the active one. An action is baked once, even if several strips
+    play it. Returns the total of the returned values, and the errors.
+    """
+    animation_data = armature_object.animation_data
+    assert animation_data is not None and context.scene
+    jobs: dict[tuple, tuple] = {}
+    for user in get_action_users(armature_object):
+        _, _, times = jobs.setdefault((user.action, user.action_slot_handle), (user.action, user.action_slot, set()))
+        if user != animation_data:
+            times.update(get_strip_action_times(user))
+
+    scene = context.scene
+    saved_frame = scene.frame_current, scene.frame_subframe
+    saved_action, saved_slot, saved_use_nla = animation_data.action, animation_data.action_slot, animation_data.use_nla
+    # The switches & chain lengths of the rig, which baking an action changes.
+    saved_properties = {key: value for key, value in armature_object.items() if isinstance(value, float)}
+    total, errors = 0, []
+    try:
+        # The strips would be mixed into the action that is baked.
+        animation_data.use_nla = False
+        for action, slot, times in jobs.values():
+            # What the previous action left on the bones that this one does not animate must not get into the bake.
+            _reset_pose_bones(armature_object, [bone.name for bone in armature_object.pose.bones])
+            for key, value in saved_properties.items():
+                set_rig_property(armature_object, key, value)
+            animation_data.action = action
+            if slot is not None:
+                animation_data.action_slot = slot
+            start, end = get_action_frame_range(action)
+            try:
+                total += bake(start, end, times)
+            except RuntimeError as e:
+                errors.append(f'{action.name}: {e}')
+    finally:
+        animation_data.action = saved_action
+        if saved_action is not None and saved_slot is not None:
+            animation_data.action_slot = saved_slot
+        animation_data.use_nla = saved_use_nla
+        scene.frame_set(saved_frame[0], subframe=saved_frame[1])
+    return total, errors
 
 
 # ----------------------------------------------------------------------------------------------------------------
