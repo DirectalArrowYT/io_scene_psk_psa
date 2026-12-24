@@ -48,6 +48,7 @@ from .psa.import_ import (
     ui as psa_import_ui,
     properties as psa_import_properties,
 )
+from . import updater
 
 _needs_reload = 'bpy' in locals()
 
@@ -92,6 +93,15 @@ if _needs_reload:
     importlib.reload(psa_import_ui)
     importlib.reload(psa_file_handlers)
 
+    importlib.reload(updater.changelog)
+    importlib.reload(updater.install)
+    importlib.reload(updater.check)
+    importlib.reload(updater.user_state)
+    importlib.reload(updater.ui)
+    importlib.reload(updater.prompt)
+    importlib.reload(updater.operators)
+    importlib.reload(updater)
+
 import bpy
 from bpy.props import PointerProperty
 
@@ -132,6 +142,7 @@ _modules = (
     rig_operators,
     rig_ui,
     rig_face_presets_ui,
+    updater,
 )
 
 def register():

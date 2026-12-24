@@ -36,6 +36,7 @@ For Blender 4.1 and lower, see [Legacy Compatibility](#legacy-compatibility).
 * **Fix Bone Tails**: bones are re-oriented on import so that their tails point to the next joint (e.g., the upper arm points to the elbow). The original orientations are remembered, so PSA imports and PSK/PSA exports are identical to the originals.
 * **Animate Ready**: an optional control rig (IK arms & legs with IK/FK switching, foot roll, finger, eye & facial controls) that is set up on import. The controls are never exported, and PSA animations imported onto the rig are baked onto the controls automatically. See [Animate Ready Rig](#animate-ready-rig).
 * **Auto Setup Textures**: materials are set up with their textures automatically on import, using the material files exported by FModel (`.json`) or UE Viewer (`.mat`, `.props.txt`), or by matching texture names.
+* **Updates**: when Blender starts, the add-on looks for a newer version on GitHub and shows its patch notes, with buttons to update, skip the version or be reminded later. Nothing is installed until you choose to. Needs Blender's **Allow Online Access** setting; turn the check off in the add-on's preferences.
 
 # Usage
 

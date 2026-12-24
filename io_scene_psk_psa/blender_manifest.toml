@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "io_scene_psk_psa"
-version = "9.4.1"
+version = "9.5.0"
 name = "Unreal PSK/PSA (.psk/.psa)"
 tagline = "Import and export PSK and PSA files used in Unreal Engine"
 maintainer = "Colin Basnett <cmbasnett@gmail.com>"
@@ -28,3 +28,4 @@ paths_exclude_pattern = [
 
 [permissions]
 files = "Read and write PSK and PSA files from and to disk"
+network = "Check GitHub for a newer version, and download it when you choose to"
