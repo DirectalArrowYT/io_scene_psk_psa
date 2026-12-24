@@ -17,7 +17,8 @@ This software is licensed under the [GPLv3](https://www.gnu.org/licenses/gpl-3.0
 This fork is not on the Blender Extensions platform. Download the repository as a zip, zip the `io_scene_psk_psa`
 folder on its own, then in Blender use `Edit` > `Preferences` > `Get Extensions` > the drop-down menu >
 `Install from Disk...` and pick that zip. It uses the same id as the original addon, so it replaces it; disable or
-remove the original first if you have it. Needs Blender 4.5 or newer.
+remove the original first if you have it. Needs Blender 4.5 or newer. From version 9.5.0 on, the add-on offers
+newer versions itself.
 
 The original addon: for Blender 4.2 and higher, download the latest version from the [Blender Extensions](https://extensions.blender.org/add-ons/io-scene-psk-psa/) platform.
 
